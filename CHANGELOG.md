@@ -1,3 +1,11 @@
+## [1.0.2](https://github.com/jeffgarc1a/TR-100/compare/v1.0.1...v1.0.2) (2026-12-06)
+
+### Bug Fixes
+
+* add portable CPU frequency fallbacks ([1b330f8](https://github.com/jeffgarc1a/TR-100/commit/1b330f8ee59285ff5ede0598781c89ee34aa0c39)), closes [#3](https://github.com/jeffgarc1a/TR-100/issues/3)
+* read native macOS DNS configuration ([44b5bac](https://github.com/jeffgarc1a/TR-100/commit/44b5bac2665bf335340b2e1744b799b6c20f7df3))
+* support Linux lastlog2 and login fallbacks ([c83d6b4](https://github.com/jeffgarc1a/TR-100/commit/c83d6b4a7ca42cfcdc39e927ea5f7c3e6fb1f291))
+
 ## [1.0.1](https://github.com/jeffgarc1a/TR-100/compare/v1.0.0...v1.0.1) (2026-12-06)
 
 ### Bug Fixes
