@@ -197,6 +197,10 @@ is_number() {
     [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]]
 }
 
+is_positive_number() {
+    is_number "$1" && [[ $1 =~ [1-9] ]]
+}
+
 format_usage() {
     local used=$1 total=$2 divisor=$3
     if ! is_number "$used" || ! is_number "$total"; then
@@ -345,12 +349,21 @@ if [ -z "$net_client_ip" ]; then
     net_client_ip=$(who am i 2>/dev/null | awk '{gsub(/[()]/, "", $5); print $5}')
 fi
 net_client_ip=${net_client_ip:-Not connected}
-net_dns_ip=()
-if [ -r /etc/resolv.conf ]; then
-    while IFS= read -r dns_ip; do
-        net_dns_ip+=("$dns_ip")
-    done < <(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf)
+net_dns_servers=""
+if [ "$os_type" = Darwin ] && command -v scutil >/dev/null 2>&1; then
+    # macOS keeps scoped and supplemental resolvers outside resolv.conf.
+    net_dns_info=$(LC_ALL=C scutil --dns 2>/dev/null) || net_dns_info=""
+    net_dns_servers=$(awk '
+        $1 ~ /^nameserver\[[0-9]+\]$/ && $2 == ":" && NF >= 3 {print $3}
+    ' <<< "$net_dns_info")
 fi
+if [ -z "$net_dns_servers" ] && [ -r /etc/resolv.conf ]; then
+    net_dns_servers=$(awk '$1 == "nameserver" && NF >= 2 {print $2}' /etc/resolv.conf)
+fi
+net_dns_ip=()
+while IFS= read -r dns_ip; do
+    net_dns_ip+=("$dns_ip")
+done < <(awk 'NF && !seen[$0]++' <<< "$net_dns_servers")
 
 # CPU Information
 cpu_model="" cpu_hypervisor="" cpu_cores="" cpu_sockets="" cpu_freq_mhz=""
@@ -362,7 +375,9 @@ case "$os_type" in
             cpu_hypervisor=$(awk -F: '$1 == "Hypervisor vendor" {sub(/^[[:space:]]+/, "", $2); print $2; exit}' <<< "$cpu_info")
             cpu_cores=$(awk -F: '$1 == "CPU(s)" {print $2 + 0; exit}' <<< "$cpu_info")
             cpu_sockets=$(awk -F: '$1 == "Socket(s)" {print $2 + 0; exit}' <<< "$cpu_info")
-            cpu_freq_mhz=$(awk -F: '$1 == "CPU max MHz" {print $2 + 0; exit}' <<< "$cpu_info")
+            cpu_freq_mhz=$(awk -F: '$1 == "CPU max MHz" {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit
+            }' <<< "$cpu_info")
             if [ -n "$cpu_info" ]; then cpu_hypervisor=${cpu_hypervisor:-Bare Metal}; fi
         fi
         if [ -r /proc/cpuinfo ]; then
@@ -378,18 +393,38 @@ case "$os_type" in
                 cpu_sockets=$(awk -F: '/^physical id[[:space:]]*:/ {sockets[$2]=1}
                     END {for (id in sockets) n++; if (n) print n}' /proc/cpuinfo)
             fi
-            cpu_current_mhz=$(awk -F: '/^cpu MHz[[:space:]]*:/ {print $2 + 0; exit}' /proc/cpuinfo)
-            cpu_freq_mhz=${cpu_current_mhz:-$cpu_freq_mhz}
+            cpu_current_mhz=$(awk -F: '/^cpu MHz[[:space:]]*:/ {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit
+            }' /proc/cpuinfo)
+            if is_positive_number "$cpu_current_mhz"; then cpu_freq_mhz=$cpu_current_mhz; fi
+        fi
+        if ! is_positive_number "$cpu_freq_mhz"; then
+            # CPUFreq exposes kHz; prefer hardware readings, then scaling or maximum.
+            for cpu_freq_source in cpuinfo_cur_freq scaling_cur_freq cpuinfo_max_freq; do
+                for cpu_freq_file in /sys/devices/system/cpu/cpufreq/policy[0-9]*/"$cpu_freq_source" \
+                                     /sys/devices/system/cpu/cpu[0-9]*/cpufreq/"$cpu_freq_source"; do
+                    [ -r "$cpu_freq_file" ] || continue
+                    read -r cpu_freq_khz 2>/dev/null < "$cpu_freq_file"
+                    if is_positive_number "$cpu_freq_khz"; then
+                        cpu_freq_mhz=$(LC_ALL=C awk -v khz="$cpu_freq_khz" 'BEGIN {print khz / 1000}')
+                        break 2
+                    fi
+                done
+            done
         fi
         ;;
     Darwin|FreeBSD|OpenBSD|NetBSD|DragonFly)
         cpu_model=$(read_sysctl machdep.cpu.brand_string hw.model)
         cpu_cores=$(read_sysctl hw.logicalcpu hw.ncpu)
         cpu_sockets=$(read_sysctl hw.packages)
-        cpu_freq_hz=$(read_sysctl hw.cpufrequency)
-        if is_number "$cpu_freq_hz"; then
-            cpu_freq_mhz=$(LC_ALL=C awk -v hz="$cpu_freq_hz" 'BEGIN {print hz / 1000000}')
-        else
+        for cpu_freq_key in hw.cpufrequency hw.cpufrequency_max; do
+            cpu_freq_hz=$(read_sysctl "$cpu_freq_key")
+            if is_positive_number "$cpu_freq_hz"; then
+                cpu_freq_mhz=$(LC_ALL=C awk -v hz="$cpu_freq_hz" 'BEGIN {print hz / 1000000}')
+                break
+            fi
+        done
+        if ! is_positive_number "$cpu_freq_mhz"; then
             cpu_freq_mhz=$(read_sysctl dev.cpu.0.freq hw.clockrate hw.cpuspeed)
         fi
         cpu_guest=$(read_sysctl kern.vm_guest kern.hv_vmm_present)
@@ -516,17 +551,23 @@ else
 fi
 
 # Last login and Uptime
-last_login="" last_login_ip="" last_login_time="N/A"
-if command -v lastlog >/dev/null 2>&1; then
-    last_login=$(LC_ALL=C lastlog -u "$net_current_user" 2>/dev/null)
-elif command -v last >/dev/null 2>&1; then
-    last_login=$(LC_ALL=C last -1 "$net_current_user" 2>/dev/null)
+last_login="" last_login_ip="" last_login_time=""
+last_login_tools=(lastlog last)
+if [ "$os_type" = Linux ]; then
+    last_login_tools=(lastlog2 "${last_login_tools[@]}")
 fi
-if [[ "$last_login" == *'**Never logged in**'* ]]; then
-    last_login_time="Never logged in"
-elif [ -n "$last_login" ]; then
+for login_tool in "${last_login_tools[@]}"; do
+    command -v "$login_tool" >/dev/null 2>&1 || continue
+    if [ "$login_tool" = last ]; then
+        last_login=$(LC_ALL=C last -1 "$net_current_user" 2>/dev/null) || continue
+    else
+        last_login=$(LC_ALL=C "$login_tool" -u "$net_current_user" 2>/dev/null) || continue
+    fi
     IFS='|' read -r last_login_ip last_login_time < <(awk -v user="$net_current_user" '
         $1 == user {
+            if (index($0, "**Never logged in**")) {
+                print "|Never logged in"; exit
+            }
             for (i=2; i<=NF; i++) {
                 if ($i ~ /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)$/) {
                     host=(i > 3 ? $(i-1) : "")
@@ -536,8 +577,9 @@ elif [ -n "$last_login" ]; then
                 }
             }
         }' <<< "$last_login")
-    last_login_time=${last_login_time:-N/A}
-fi
+    if [ -n "$last_login_time" ]; then break; fi
+done
+last_login_time=${last_login_time:-N/A}
 if [[ "$last_login_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$last_login_ip" == *:* ]]; then
     last_login_ip_present=1
 fi

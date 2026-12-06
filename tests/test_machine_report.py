@@ -19,6 +19,7 @@ UTF8_LOCALE = next(
 SYSTEM_FILES = (
     "/etc/os-release", "/usr/lib/os-release", "/etc/resolv.conf",
     "/proc/cpuinfo", "/proc/meminfo", "/proc/loadavg", "/proc/uptime",
+    "/sys/devices/system/cpu",
 )
 
 
@@ -145,6 +146,48 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rows["CORES"], "16 vCPU(s) / 1 Socket(s)")
         self.assertEqual(rows["HYPERVISOR"], "N/A")
 
+    def test_linux_sysfs_cpu_frequency(self):
+        self.system_file("/proc/cpuinfo", "processor : 0\nHardware : ARM Cortex-A72\n")
+        self.command("lscpu", {"": "CPU(s): 4\nCPU max MHz: 0.0"})
+        for directory in ("cpu0/cpufreq", "cpufreq/policy4"):
+            for attribute in ("cpuinfo_cur_freq", "scaling_cur_freq", "cpuinfo_max_freq"):
+                with self.subTest(directory=directory, attribute=attribute):
+                    path = f"/sys/devices/system/cpu/{directory}/{attribute}"
+                    self.system_file(path, "1800000\n")
+                    rows = self.report()
+                    self.assertEqual(rows["CPU FREQ"], "1.80 GHz")
+                    self.assertEqual(rows["PROCESSOR"], "ARM Cortex-A72")
+                    (self.root / path.lstrip("/")).unlink()
+
+    def test_linux_sysfs_frequency_priority_and_invalid_values(self):
+        current = "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq"
+        scaling = "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq"
+        maximum = "/sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq"
+        self.system_file(current, "1700000\n")
+        self.system_file(scaling, "1800000\n")
+        self.system_file(maximum, "2400000\n")
+        self.assertEqual(self.report()["CPU FREQ"], "1.70 GHz")
+        self.system_file(current, "0\n")
+        self.assertEqual(self.report()["CPU FREQ"], "1.80 GHz")
+        for value in ("", "0", "0.0", "-1000", "unknown", "1800000 kHz"):
+            with self.subTest(value=value):
+                self.system_file(scaling, value)
+                self.assertEqual(self.report()["CPU FREQ"], "2.40 GHz")
+        self.system_file(maximum, "unknown\n")
+        self.assertEqual(self.report()["CPU FREQ"], "N/A")
+
+    def test_linux_frequency_preserves_proc_and_lscpu(self):
+        self.linux()
+        self.system_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq",
+                         "1800000\n")
+        self.assertEqual(self.report()["CPU FREQ"], "2.40 GHz")
+        for value in ("", "0.0", "unknown", "2400 MHz"):
+            with self.subTest(value=value):
+                self.system_file("/proc/cpuinfo", f"processor : 0\ncpu MHz : {value}\n")
+                self.assertEqual(self.report()["CPU FREQ"], "3.60 GHz")
+        self.command("lscpu", {"": "CPU max MHz: 3600 MHz"})
+        self.assertEqual(self.report()["CPU FREQ"], "1.80 GHz")
+
     def test_legacy_linux_memory(self):
         self.linux()
         self.system_file("/proc/meminfo",
@@ -220,6 +263,22 @@ class ReportTests(unittest.TestCase):
         self.sysctl(values)
         self.assertEqual(self.report()["CPU FREQ"], "3.20 GHz")
 
+    def test_macos_maximum_cpu_frequency_fallback(self):
+        self.platform("Darwin")
+        for current in (None, "", "0", "0.0", "unknown", "3200000000 Hz"):
+            with self.subTest(current=current):
+                values = {"hw.cpufrequency_max": 3200000000}
+                if current is not None:
+                    values["hw.cpufrequency"] = current
+                self.sysctl(values)
+                self.assertEqual(self.report()["CPU FREQ"], "3.20 GHz")
+        self.sysctl({"hw.cpufrequency": 2800000000, "hw.cpufrequency_max": 3200000000})
+        self.assertEqual(self.report()["CPU FREQ"], "2.80 GHz")
+        for maximum in ("", "0", "0.0", "unknown"):
+            with self.subTest(maximum=maximum):
+                self.sysctl({"hw.cpufrequency_max": maximum})
+                self.assertEqual(self.report()["CPU FREQ"], "N/A")
+
     def test_freebsd_and_dragonfly(self):
         values = {
             "hw.model": "AMD EPYC", "hw.ncpu": 16, "hw.clockrate": 2600,
@@ -288,7 +347,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rows["OS"], "OtherOS 1.2.3")
         self.assertEqual(rows["HOSTNAME"], "host.test")
         self.assertEqual(rows["MACHINE IP"], "No IP found")
-        for name in ("MEMORY", "VOLUME", "CORES", "LOAD  1m", "UPTIME", "LAST LOGIN"):
+        for name in ("MEMORY", "VOLUME", "CORES", "CPU FREQ", "LOAD  1m", "UPTIME", "LAST LOGIN"):
             self.assertEqual(rows[name], "N/A")
 
     def test_bsd_uptime_format_without_sysctl(self):
@@ -308,10 +367,101 @@ class ReportTests(unittest.TestCase):
                                  "    inet6 2001:db8::12 prefixlen 64"})
         self.assertEqual(self.report()["MACHINE IP"], "2001:db8::12")
 
+    def test_macos_dns_uses_scutil_and_removes_duplicates(self):
+        self.platform("Darwin")
+        self.system_file("/etc/resolv.conf", "nameserver 192.0.2.99\n")
+        self.command("scutil", {"--dns":
+            "DNS configuration\nresolver #1\n"
+            "  search domain[0] : example.test\n"
+            "  nameserver[0] : 192.0.2.53\n"
+            "  nameserver[1] : 2001:db8::53\n"
+            "resolver #2\n  nameserver[0] : fe80::1%en0\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n  nameserver[0] : 192.0.2.53\n"
+            "  nameserver[1] : 2001:db8::53\n"})
+        rows = self.report()
+        self.assertEqual([value for name, value in rows.items() if name.startswith("DNS")],
+                         ["192.0.2.53", "2001:db8::53", "fe80::1%en0"])
+
+    def test_macos_dns_falls_back_to_resolv_conf(self):
+        self.platform("Darwin")
+        self.system_file("/etc/resolv.conf",
+                         "# Local resolver\nnameserver 192.0.2.53\n"
+                         "nameserver 192.0.2.53\nnameserver 2001:db8::53\n"
+                         "nameserver\n")
+        for response in (None, "", "No DNS configuration available", "nameserver[0] :",
+                         ("nameserver[0] : 192.0.2.99", 1)):
+            with self.subTest(response=response):
+                if response is not None:
+                    self.command("scutil", {"--dns": response})
+                rows = self.report()
+                self.assertEqual([value for name, value in rows.items() if name.startswith("DNS")],
+                                 ["192.0.2.53", "2001:db8::53"])
+        (self.root / "etc/resolv.conf").unlink()
+        self.assertFalse(any(name.startswith("DNS") for name in self.report()))
+
+    def test_linux_dns_ignores_scutil(self):
+        self.linux()
+        self.command("scutil", {"--dns": "nameserver[0] : 192.0.2.99"})
+        rows = self.report()
+        self.assertEqual(rows["DNS  IP 1"], "192.0.2.53")
+        self.assertEqual(rows["DNS  IP 2"], "2001:db8::53")
+
     def test_never_logged_in(self):
         self.command("lastlog", {"-u tester": "Username Port From Latest\n"
                                 "tester **Never logged in**"})
         self.assertEqual(self.report()["LAST LOGIN"], "Never logged in")
+
+    def test_linux_prefers_lastlog2(self):
+        self.linux()
+        for host in ("192.0.2.21", "2001:db8::21", ""):
+            with self.subTest(host=host):
+                self.command("lastlog2", {"-u tester": "Username Port From Latest\n"
+                             f"tester pts/1 {host} Sun Dec 6 11:22:33 +0000 2026"})
+                rows = self.report()
+                self.assertEqual(rows["LAST LOGIN"], "Dec 6 11:22:33 2026")
+                if host:
+                    self.assertEqual(rows[""], host)
+                else:
+                    self.assertNotIn("", rows)
+        (self.bin / "lastlog").unlink()
+        self.assertEqual(self.report()["LAST LOGIN"], "Dec 6 11:22:33 2026")
+
+    def test_linux_lastlog2_never_logged_in(self):
+        self.linux()
+        self.command("lastlog2", {"-u tester": "Username Port From Latest\n"
+                                 "tester **Never logged in**"})
+        rows = self.report()
+        self.assertEqual(rows["LAST LOGIN"], "Never logged in")
+        self.assertNotIn("", rows)
+
+    def test_linux_lastlog2_falls_back_on_unusable_records(self):
+        self.command("last", {"-1 tester":
+            "tester pts/0 192.0.2.20 Fri Nov 1 10:21 - 11:20 (00:59)\n"
+            "\nwtmp begins Fri Nov 1 00:00:00 2024"})
+        for response in ("", "Username Port From Latest", "tester pts/1 (unknown)",
+                         "other-user **Never logged in**",
+                         ("tester pts/1 192.0.2.21 Sun Dec 6 11:22:33 +0000 2026", 1)):
+            with self.subTest(response=response):
+                self.linux()
+                self.command("lastlog2", {"-u tester": response})
+                rows = self.report()
+                self.assertEqual(rows["LAST LOGIN"], "Nov 1 10:20:30 2024")
+                self.assertEqual(rows[""], "2001:db8::10")
+                self.command("lastlog", {"-u tester": ("Cannot read login database", 1)})
+                rows = self.report()
+                self.assertEqual(rows["LAST LOGIN"], "Nov 1 10:21")
+                self.assertEqual(rows[""], "192.0.2.20")
+        (self.bin / "last").unlink()
+        rows = self.report()
+        self.assertEqual(rows["LAST LOGIN"], "N/A")
+        self.assertNotIn("", rows)
+
+    def test_macos_login_ignores_lastlog2(self):
+        self.platform("Darwin")
+        self.command("lastlog2", {"-u tester": "tester **Never logged in**"})
+        self.command("last", {"-1 tester": "tester ttys000 Fri Nov 1 10:20 still logged in"})
+        self.assertEqual(self.report()["LAST LOGIN"], "Nov 1 10:20")
 
     def test_linux_without_lastlog_uses_last(self):
         self.linux()
