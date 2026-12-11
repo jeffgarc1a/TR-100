@@ -1,3 +1,9 @@
+## [1.0.3](https://github.com/jeffgarc1a/TR-100/compare/v1.0.2...v1.0.3) (2026-12-11)
+
+### Bug Fixes
+
+* **ci:** lock workflow dependencies ([61b415f](https://github.com/jeffgarc1a/TR-100/commit/61b415f43e984fb0b6408c6d250bc45c021b2a4e))
+
 ## [1.0.2](https://github.com/jeffgarc1a/TR-100/compare/v1.0.1...v1.0.2) (2026-12-06)
 
 ### Bug Fixes
